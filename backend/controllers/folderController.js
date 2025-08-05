@@ -379,6 +379,7 @@
 
 const Folder = require("../models/Folder");
 const User = require("../models/User");
+const mongoose = require("mongoose");
 
 // دوال مساعدة للتحقق من الصلاحيات
 function canAccessFolder(folder, user) {
@@ -716,13 +717,51 @@ exports.getFilesInFolder = async (req, res) => {
 // جلب المجلدات الرئيسية للمستخدم
 exports.getMainFolders = async (req, res) => {
     try {
-        const query = req.user.role === "admin"
-            ? { parent: null }
-            : { parent: null, user: req.user.id };
-
-        const mainFolders = await Folder.find(query).select("name createdAt").lean();
+        let mainFolders;
+        
+        if (req.user.role === "admin") {
+            // Pour les admins, récupérer tous les dossiers principaux
+            mainFolders = await Folder.find({ parent: null })
+                .select("name createdAt user isSharedCopy originalOwner")
+                .populate("originalOwner", "username email")
+                .lean();
+        } else {
+            // Pour les utilisateurs normaux, récupérer leurs dossiers principaux ET les dossiers partagés copiés
+            const userMainFolder = await Folder.findOne({ 
+                user: req.user.id, 
+                parent: null 
+            });
+            
+            if (userMainFolder) {
+                // Récupérer les dossiers principaux de l'utilisateur
+                const userFolders = await Folder.find({ 
+                    parent: null, 
+                    user: req.user.id 
+                })
+                .select("name createdAt user isSharedCopy originalOwner")
+                .populate("originalOwner", "username email")
+                .lean();
+                
+                // Récupérer les dossiers partagés copiés qui sont enfants du dossier principal
+                const sharedFolders = await Folder.find({ 
+                    parent: userMainFolder._id,
+                    user: req.user.id,
+                    isSharedCopy: true
+                })
+                .select("name createdAt user isSharedCopy originalOwner sharedAt")
+                .populate("originalOwner", "username email")
+                .lean();
+                
+                mainFolders = [...userFolders, ...sharedFolders];
+            } else {
+                // Si l'utilisateur n'a pas de dossier principal, créer un vide
+                mainFolders = [];
+            }
+        }
+        
         res.status(200).json(mainFolders);
     } catch (error) {
+        console.error('Error in getMainFolders:', error);
         res.status(500).json({ message: "خطأ في الخادم." });
     }
 };
@@ -731,7 +770,8 @@ exports.getMainFolders = async (req, res) => {
 exports.getMainFolderWithContents = async (req, res) => {
     try {
         const { folderId } = req.params;
-        const folder = await Folder.findOne({ _id: folderId });
+        const folder = await Folder.findOne({ _id: folderId })
+            .populate("originalOwner", "username email");
         if (!folder) {
             return res.status(404).json({ message: "Dossier non trouvé" });
         }
@@ -754,7 +794,8 @@ exports.getFolderTree = async (folder, user) => {
     if (folderObj.subfolders && Array.isArray(folderObj.subfolders)) {
         folderObj.subfolders = await Promise.all(
             folderObj.subfolders.map(async (subfolderId) => {
-                const subfolder = await Folder.findOne({ _id: subfolderId });
+                const subfolder = await Folder.findOne({ _id: subfolderId })
+                    .populate("originalOwner", "username email");
                 if (subfolder && canAccessFolder(subfolder, user)) {
                     return await exports.getFolderTree(subfolder, user);
                 }
@@ -921,27 +962,101 @@ exports.respondToFileShare = async (req, res) => {
     const { response } = req.body; // "accepted" أو "rejected"
 
     try {
+        console.log('🔍 respondToFileShare called with:', { folderId, fileId, response, userId: req.user.id });
+
         const folder = await Folder.findById(folderId);
         if (!folder) {
+            console.error('❌ Folder not found:', folderId);
             return res.status(404).json({ message: "Folder not found." });
         }
 
+        console.log('✅ Folder found:', folder.name);
+
         const file = folder.files.id(fileId);
         if (!file) {
+            console.error('❌ File not found:', fileId);
             return res.status(404).json({ message: "File not found." });
         }
 
+        console.log('✅ File found:', file.name);
+        console.log('📋 File sharedWith entries:', file.sharedWith);
+
         const sharedEntry = file.sharedWith.find(entry => entry.user.toString() === req.user.id);
         if (!sharedEntry) {
+            console.error('❌ User not found in sharedWith:', req.user.id);
             return res.status(403).json({ message: "Not shared with you." });
         }
+
+        console.log('✅ Shared entry found:', sharedEntry);
+        console.log('🔄 Updating status from', sharedEntry.type, 'to', response);
 
         sharedEntry.type = response;
         await folder.save();
 
-        res.status(200).json({ message: `You have ${response} the shared file.` });
+        console.log('✅ Folder saved successfully');
+
+        // Si l'utilisateur accepte le fichier, le copier dans son dossier principal
+        if (response === "accepted") {
+            try {
+                console.log('📁 Copying accepted file to user\'s main folder...');
+                
+                // Trouver le dossier principal de l'utilisateur qui accepte
+                const userMainFolder = await Folder.findOne({ 
+                    user: req.user.id, 
+                    parent: null 
+                });
+
+                if (!userMainFolder) {
+                    console.error('❌ User main folder not found for user:', req.user.id);
+                    return res.status(404).json({ message: "User main folder not found." });
+                }
+
+                console.log('✅ User main folder found:', userMainFolder.name);
+
+                // Créer une copie du fichier
+                const fileCopy = {
+                    name: file.name,
+                    mimetype: file.mimetype,
+                    data: file.data,
+                    size: file.size,
+                    status: file.status,
+                    tags: file.tags,
+                    createdAt: new Date(),
+                    sharedWith: [],
+                    originalOwner: folder.user, // Garder une référence au propriétaire original
+                    originalFileId: file._id, // Garder une référence au fichier original
+                    isSharedCopy: true // Marquer comme une copie partagée
+                };
+
+                // Ajouter le fichier copié au dossier principal de l'utilisateur
+                userMainFolder.files.push(fileCopy);
+                await userMainFolder.save();
+
+                console.log('✅ File copied successfully to user\'s main folder');
+                console.log('📄 Copied file details:', {
+                    name: fileCopy.name,
+                    size: fileCopy.size,
+                    originalOwner: folder.user,
+                    isSharedCopy: true
+                });
+
+            } catch (copyError) {
+                console.error('❌ Error copying file to user folder:', copyError);
+                // Ne pas échouer complètement si la copie échoue
+                console.log('⚠️ Continuing with share response despite copy error');
+            }
+        }
+
+        res.status(200).json({ 
+            message: `You have ${response} the shared file.`,
+            fileId: fileId,
+            folderId: folderId,
+            status: response,
+            copied: response === "accepted"
+        });
     } catch (error) {
-        console.error("Error responding to file share:", error);
+        console.error("❌ Error responding to file share:", error);
+        console.error("Error stack:", error.stack);
         res.status(500).json({ message: "Server error", error: error.message });
     }
 };
@@ -949,25 +1064,139 @@ exports.respondToFileShare = async (req, res) => {
 // جلب الملفات المشتركة مع المستخدم
 exports.getSharedFiles = async (req, res) => {
     try {
-        const folders = await Folder.find({
-            "files.sharedWith.user": req.user.id,
-            "files.sharedWith.type": "accepted"
-        }).populate("user", "username email");
+        console.log("🔍 getSharedFiles called for user:", req.user.id);
+        
+        // Check if user exists and has valid ID
+        if (!req.user || !req.user.id) {
+            console.error("❌ Invalid user or user ID");
+            return res.status(400).json({ message: "Invalid user" });
+        }
+
+        // First, let's check if we can connect to the database
+        if (mongoose.connection.readyState !== 1) {
+            console.error("❌ Database not connected");
+            return res.status(500).json({ message: "Database connection error" });
+        }
+
+        console.log("✅ Database connection verified");
+
+        // Use a more defensive query approach
+        let folders;
+        try {
+            folders = await Folder.find({
+                "files.sharedWith.user": req.user.id,
+                "files.sharedWith.type": "accepted"
+            }).populate("user", "username email");
+            
+            console.log(`📁 Found ${folders.length} folders with accepted shares`);
+        } catch (queryError) {
+            console.error("❌ Query error:", queryError);
+            return res.status(500).json({ message: "Database query error", error: queryError.message });
+        }
 
         const sharedFiles = [];
 
+        // Process folders with error handling
+        folders.forEach((folder, folderIndex) => {
+            try {
+                console.log(`📁 Processing folder ${folderIndex + 1}: ${folder.name || 'Unnamed'} with ${folder.files ? folder.files.length : 0} files`);
+                
+                if (!folder.files || !Array.isArray(folder.files)) {
+                    console.log(`⚠️ Folder ${folderIndex + 1} has no files array`);
+                    return;
+                }
+                
+                folder.files.forEach((file, fileIndex) => {
+                    try {
+                        console.log(`📄 Processing file ${fileIndex + 1}: ${file.name || 'Unnamed'}`);
+                        
+                        // Check if file has sharedWith property
+                        if (!file.sharedWith || !Array.isArray(file.sharedWith)) {
+                            console.log(`⚠️ File ${fileIndex + 1} has no sharedWith array`);
+                            return;
+                        }
+                        
+                        console.log(`   sharedWith entries: ${file.sharedWith.length}`);
+                        
+                        // Check if this file is shared with the current user
+                        const isSharedWith = file.sharedWith.some(entry => {
+                            try {
+                                return entry && 
+                                       entry.user && 
+                                       entry.user.toString() === req.user.id && 
+                                       entry.type === "accepted";
+                            } catch (entryError) {
+                                console.log(`⚠️ Error processing sharedWith entry:`, entryError.message);
+                                return false;
+                            }
+                        });
+                        
+                        console.log(`   Is shared with user: ${isSharedWith}`);
+                        
+                        if (isSharedWith) {
+                            // Safely extract file data
+                            const fileData = {
+                                fileId: file._id || null,
+                                fileName: file.name || 'Unnamed',
+                                mimetype: file.mimetype || 'unknown',
+                                size: file.data ? file.data.length : 0,
+                                status: file.status || 'courent',
+                                tags: file.tags || [],
+                                uploadedAt: file.createdAt || (file._id ? file._id.getTimestamp() : new Date()),
+                                folderId: folder._id || null,
+                                folderName: folder.name || 'Unnamed',
+                                owner: {
+                                    id: folder.user ? folder.user._id : null,
+                                    username: folder.user ? folder.user.username : 'Unknown',
+                                    email: folder.user ? folder.user.email : 'unknown@example.com',
+                                },
+                            };
+                            
+                            sharedFiles.push(fileData);
+                            console.log(`✅ Added file: ${fileData.fileName}`);
+                        }
+                    } catch (fileError) {
+                        console.error(`❌ Error processing file ${fileIndex + 1}:`, fileError.message);
+                    }
+                });
+            } catch (folderError) {
+                console.error(`❌ Error processing folder ${folderIndex + 1}:`, folderError.message);
+            }
+        });
+
+        console.log(`📋 Returning ${sharedFiles.length} shared files`);
+        res.status(200).json(sharedFiles);
+        
+    } catch (error) {
+        console.error("❌ Error getting shared files:", error);
+        console.error("Error details:", error.message);
+        console.error("Stack trace:", error.stack);
+        res.status(500).json({ message: "Server error", error: error.message });
+    }
+};
+
+// جلب الملفات في انتظار الرد (pending)
+exports.getPendingFileShares = async (req, res) => {
+    try {
+        const folders = await Folder.find({
+            "files.sharedWith.user": req.user.id,
+            "files.sharedWith.type": "pending"
+        }).populate("user", "username email");
+
+        const pendingFiles = [];
+
         folders.forEach(folder => {
             folder.files.forEach(file => {
-                const isSharedWith = file.sharedWith.some(
-                    entry => entry.user.toString() === req.user.id && entry.type === "accepted"
+                const isPending = file.sharedWith && file.sharedWith.some(
+                    entry => entry.user.toString() === req.user.id && entry.type === "pending"
                 );
                 
-                if (isSharedWith) {
-                    sharedFiles.push({
+                if (isPending) {
+                    pendingFiles.push({
                         fileId: file._id,
                         fileName: file.name,
                         mimetype: file.mimetype,
-                        size: file.data.length,
+                        size: file.data ? file.data.length : 0,
                         status: file.status,
                         tags: file.tags,
                         uploadedAt: file.createdAt || file._id.getTimestamp(),
@@ -983,9 +1212,9 @@ exports.getSharedFiles = async (req, res) => {
             });
         });
 
-        res.status(200).json(sharedFiles);
+        res.status(200).json(pendingFiles);
     } catch (error) {
-        console.error("Error getting shared files:", error);
+        console.error("Error getting pending file shares:", error);
         res.status(500).json({ message: "Server error", error: error.message });
     }
 };

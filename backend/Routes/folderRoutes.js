@@ -135,6 +135,7 @@ const {
     shareFile,
     respondToFileShare,
     getSharedFiles,
+    getPendingFileShares,
 } = require("../controllers/folderController");
 
 // إنشاء مجلد (admin أو user)
@@ -235,19 +236,102 @@ router.post("/:folderId/respond", verifyToken, async (req, res) => {
     const folderId = req.params.folderId;
 
     try {
+        console.log('🔍 respondToFolderShare called with:', { folderId, response, userId: req.user.id });
+
         const folder = await Folder.findById(folderId);
-        if (!folder) return res.status(404).json({ message: "Folder not found." });
+        if (!folder) {
+            console.log('❌ Folder not found:', folderId);
+            return res.status(404).json({ message: "Folder not found." });
+        }
 
         const sharedEntry = folder.sharedWith.find(
             (entry) => entry.user.toString() === req.user.id
         );
-        if (!sharedEntry) return res.status(403).json({ message: "Not shared with you." });
+        if (!sharedEntry) {
+            console.log('❌ Not shared with user:', req.user.id);
+            return res.status(403).json({ message: "Not shared with you." });
+        }
 
         sharedEntry.type = response;
         await folder.save();
 
-        res.status(200).json({ message: `You have ${response} the shared folder.` });
+        // Si le dossier est accepté, le copier dans l'espace de l'utilisateur
+        if (response === "accepted") {
+            try {
+                console.log('📁 Copying accepted folder to user space...');
+                
+                // Trouver le dossier principal de l'utilisateur
+                let userMainFolder = await Folder.findOne({ 
+                    user: req.user.id, 
+                    parent: null 
+                });
+
+                if (!userMainFolder) {
+                    console.log('❌ User main folder not found, creating one...');
+                    userMainFolder = new Folder({
+                        name: "Dossier Principal",
+                        user: req.user.id,
+                        parent: null
+                    });
+                    await userMainFolder.save();
+                }
+
+                // Créer une copie du dossier partagé
+                const folderCopy = new Folder({
+                    name: folder.name,
+                    user: req.user.id,
+                    parent: userMainFolder._id,
+                    isSharedCopy: true,
+                    originalOwner: folder.user,
+                    originalFolderId: folder._id,
+                    sharedAt: new Date()
+                });
+
+                // Copier les sous-dossiers
+                if (folder.subfolders && folder.subfolders.length > 0) {
+                    folderCopy.subfolders = folder.subfolders.map(subfolder => ({
+                        name: subfolder.name,
+                        isSharedCopy: true,
+                        originalOwner: folder.user,
+                        originalFolderId: subfolder._id
+                    }));
+                }
+
+                // Copier les fichiers
+                if (folder.files && folder.files.length > 0) {
+                    folderCopy.files = folder.files.map(file => ({
+                        name: file.name,
+                        data: file.data,
+                        mimetype: file.mimetype,
+                        size: file.size,
+                        tags: file.tags,
+                        status: file.status,
+                        isSharedCopy: true,
+                        originalOwner: folder.user,
+                        originalFileId: file._id,
+                        createdAt: file.createdAt
+                    }));
+                }
+
+                await folderCopy.save();
+                console.log('✅ Folder copied successfully:', folderCopy._id);
+
+            } catch (copyError) {
+                console.error('❌ Error copying folder to user space:', copyError);
+                // Ne pas échouer complètement si la copie échoue
+                console.log('⚠️ Continuing with share response despite copy error');
+            }
+        }
+
+        res.status(200).json({ 
+            message: `You have ${response} the shared folder.`,
+            folderId: folderId,
+            status: response,
+            copied: response === "accepted"
+        });
     } catch (error) {
+        console.error("❌ Error responding to folder share:", error);
+        console.error("Error stack:", error.stack);
         res.status(500).json({ message: "Server error", error: error.message });
     }
 });
@@ -266,6 +350,20 @@ router.get("/shared/accepted", verifyToken, async (req, res) => {
     }
 });
 
+// جلب المجلدات في انتظار الرد (pending)
+router.get("/shared/pending-folders", verifyToken, async (req, res) => {
+    try {
+        const folders = await Folder.find({
+            "sharedWith.user": req.user.id,
+            "sharedWith.type": "pending",
+        }).populate("user", "username email");
+
+        res.status(200).json(folders);
+    } catch (error) {
+        res.status(500).json({ message: "Server error", error: error.message });
+    }
+});
+
 // مشاركة ملف مع مستخدم آخر
 router.post("/:folderId/file/:fileId/share", verifyToken, shareFile);
 
@@ -274,5 +372,55 @@ router.post("/:folderId/file/:fileId/respond", verifyToken, respondToFileShare);
 
 // جلب الملفات المشتركة مع المستخدم
 router.get("/shared/files", verifyToken, getSharedFiles);
+
+// جلب الملفات في انتظار الرد
+router.get("/shared/pending-files", verifyToken, getPendingFileShares);
+
+// جلب الملفات التي شاركها المستخدم الحالي
+router.get("/my-shared-files", verifyToken, async (req, res) => {
+    try {
+        const folders = await Folder.find({ user: req.user.id })
+            .populate("user", "username email");
+
+        const sharedFiles = [];
+
+        folders.forEach(folder => {
+            folder.files.forEach(file => {
+                if (file.sharedWith && file.sharedWith.length > 0) {
+                    sharedFiles.push({
+                        folderId: folder._id,
+                        fileId: file._id,
+                        fileName: file.name,
+                        folderName: folder.name,
+                        size: file.size,
+                        mimetype: file.mimetype,
+                        status: file.status,
+                        tags: file.tags,
+                        sharedAt: file.sharedWith[0]?.sharedAt || file.createdAt,
+                        uploadedAt: file.createdAt,
+                        sharedWith: file.sharedWith.map(share => ({
+                            user: share.user,
+                            type: share.type,
+                            sharedAt: share.sharedAt
+                        }))
+                    });
+                }
+            });
+        });
+
+        // Populate user information for each share
+        for (let file of sharedFiles) {
+            for (let share of file.sharedWith) {
+                const user = await User.findById(share.user).select('username email');
+                share.user = user;
+            }
+        }
+
+        res.status(200).json(sharedFiles);
+    } catch (error) {
+        console.error('Error getting my shared files:', error);
+        res.status(500).json({ message: "Server error", error: error.message });
+    }
+});
 
 module.exports = router;
